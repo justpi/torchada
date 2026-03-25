@@ -557,12 +557,12 @@ class _CudartWrapper:
 
 class _CudaModuleWrapper(ModuleType):
     """
-    A wrapper module that redirects torch.cuda to torch.musa,
-    but keeps certain attributes (like is_available) pointing to the original.
+    A wrapper module that redirects torch.cuda to torch.musa.
 
-    This allows downstream projects to detect MUSA platform using:
-        torch.cuda.is_available()  # Returns False on MUSA (original behavior)
-    While still using torch.cuda.* APIs that redirect to torch.musa.
+    All attributes including is_available() are redirected to torch.musa,
+    so torch.cuda.is_available() returns True when MUSA devices are present.
+    This ensures downstream libraries (e.g. diffusers, accelerate) that check
+    torch.cuda.is_available() can detect the accelerator correctly.
 
     Performance optimization: Resolved attributes are cached in __dict__ to avoid
     repeated __getattr__ calls. This reduces overhead from ~800ns to ~50ns for
@@ -570,7 +570,7 @@ class _CudaModuleWrapper(ModuleType):
     """
 
     # Attributes that should NOT be redirected to torch.musa
-    _NO_REDIRECT = {"is_available"}
+    _NO_REDIRECT = set()
 
     # Special attribute mappings for attributes not at top level of torch_musa
     # Maps attribute name -> dot-separated path within torch_musa
@@ -595,6 +595,10 @@ class _CudaModuleWrapper(ModuleType):
         self._original_cuda = original_cuda
         self._musa_module = musa_module
         self._cudart_wrapper = None
+
+    def is_available(self):
+        """Redirect torch.cuda.is_available() to torch.musa.is_available()."""
+        return self._musa_module.is_available()
 
     def cudart(self):
         """
@@ -667,8 +671,8 @@ def _patch_torch_cuda_module():
 
     This allows developers to use torch.cuda.* APIs transparently.
 
-    Note: torch.cuda.is_available() is NOT redirected - it keeps the original
-    behavior to allow downstream projects to detect the platform properly.
+    Note: torch.cuda.is_available() is redirected to torch.musa.is_available(),
+    so it returns True when MUSA devices are present.
     """
     global _original_torch_cuda
 
@@ -679,8 +683,7 @@ def _patch_torch_cuda_module():
         if _original_torch_cuda is None:
             _original_torch_cuda = torch.cuda
 
-        # Create wrapper module that redirects most things to torch.musa
-        # but keeps is_available pointing to the original
+        # Create wrapper module that redirects all attributes to torch.musa
         cuda_wrapper = _CudaModuleWrapper(_original_torch_cuda, torch.musa)
 
         # Replace torch.cuda with our wrapper in sys.modules
@@ -926,6 +929,43 @@ def _patch_autocast():
             super().__init__(device_type, *args, **kwargs)
 
     torch.amp.autocast = PatchedAutocast
+
+
+# @patch_function
+# @requires_import("torch_musa")
+# def _patch_mixed_dtype_ops():
+#     """
+#     Patch F.linear and F.conv{1,2,3}d (+ transpose variants) to auto-cast
+#     input to match weight dtype on MUSA.
+
+#     muDNN does not support mixed-dtype matrix operations. On NVIDIA GPUs
+#     cuBLAS/cuDNN silently handle implicit casting, but muDNN raises
+#     NOT_SUPPORTED or "Input type and bias type should be the same" errors.
+
+#     A common trigger is LayerNorm, which internally computes in float32 and
+#     returns float32 output even when the preceding tensor was bfloat16.
+#     That float32 intermediate then flows into a Linear/Conv layer whose
+#     weights are still bfloat16, causing the mismatch.
+#     """
+#     F = torch.nn.functional
+
+#     def _make_patched(original_fn):
+#         def patched(input, weight, bias=None, *args, **kwargs):
+#             if input.is_floating_point() and weight.is_floating_point() and input.dtype != weight.dtype:
+#                 target = weight.dtype
+#                 input = input.to(target)
+#                 if bias is not None and bias.dtype != target:
+#                     bias = bias.to(target)
+#             return original_fn(input, weight, bias, *args, **kwargs)
+#         return patched
+
+#     F.linear = _make_patched(F.linear)
+#     F.conv1d = _make_patched(F.conv1d)
+#     F.conv2d = _make_patched(F.conv2d)
+#     F.conv3d = _make_patched(F.conv3d)
+#     F.conv_transpose1d = _make_patched(F.conv_transpose1d)
+#     F.conv_transpose2d = _make_patched(F.conv_transpose2d)
+#     F.conv_transpose3d = _make_patched(F.conv_transpose3d)
 
 
 @patch_function
@@ -1383,6 +1423,136 @@ def _patch_ctypes_cdll():
     ctypes.CDLL = PatchedCDLL
 
 
+# --------------------------------------------------------------------------- #
+#  flash_attn monkey-patches for MUSA                                          #
+#  flash_attn is a CUDA-only library. On MUSA we redirect its core functions   #
+#  to torch.nn.functional.scaled_dot_product_attention (SDP) which torch_musa  #
+#  supports natively.                                                          #
+# --------------------------------------------------------------------------- #
+
+_FLASH_ATTN_MIN_MUSA_DIM = 64
+_FLASH_ATTN_MAX_MUSA_DIM = 192
+
+
+def _musa_flash_attn_varlen_func(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size=(-1, -1),
+    softcap=0.0,
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    block_table=None,
+):
+    """MUSA replacement for flash_attn.flash_attn_varlen_func.
+
+    Reshapes the variable-length packed tensors into [B, nheads, seq_len, head_dim]
+    and delegates to ``torch.nn.functional.scaled_dot_product_attention``.
+    """
+    assert len(cu_seqlens_q) == len(cu_seqlens_k), (
+        "cu_seqlens_q and cu_seqlens_k must have the same length"
+    )
+    head_dim = q.shape[-1]
+    head_cnt = q.shape[-2]
+    assert _FLASH_ATTN_MIN_MUSA_DIM <= head_dim <= _FLASH_ATTN_MAX_MUSA_DIM, (
+        f"head_dim must be in [{_FLASH_ATTN_MIN_MUSA_DIM}, {_FLASH_ATTN_MAX_MUSA_DIM}]"
+    )
+    bs = len(cu_seqlens_q) - 1
+    q = q.view(bs, -1, q.shape[-2], q.shape[-1]).transpose(1, 2)
+    k = k.view(bs, -1, k.shape[-2], k.shape[-1]).transpose(1, 2)
+    v = v.view(bs, -1, v.shape[-2], v.shape[-1]).transpose(1, 2)
+    attn_output = torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, dropout_p=dropout_p, is_causal=causal
+    )
+    return attn_output.transpose(1, 2).contiguous().view(-1, head_cnt, head_dim)
+
+
+def _musa_flash_attn_func(
+    q,
+    k,
+    v,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size=(-1, -1),
+    softcap=0.0,
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+):
+    """MUSA replacement for flash_attn.flash_attn_func.
+
+    Transposes between Flash Attention layout [B, seq, nheads, head_dim] and
+    SDP layout [B, nheads, seq, head_dim].
+    """
+    bs = q.shape[0]
+    q_seq_len = q.shape[1]
+    head_dim = q.shape[-1]
+    assert _FLASH_ATTN_MIN_MUSA_DIM <= head_dim <= _FLASH_ATTN_MAX_MUSA_DIM, (
+        f"head_dim must be in [{_FLASH_ATTN_MIN_MUSA_DIM}, {_FLASH_ATTN_MAX_MUSA_DIM}]"
+    )
+    attn_output = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        dropout_p=dropout_p,
+        is_causal=causal,
+    )
+    return attn_output.transpose(1, 2).contiguous().view(bs, q_seq_len, q.shape[-2], v.shape[-1])
+
+
+def _musa_flash_attn_forward(
+    q, k, v, dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, return_softmax
+):
+    """MUSA replacement for flash_attn.flash_attn_interface._flash_attn_forward.
+
+    Uses the MUSA-native ``_scaled_dot_product_attention_flash_musa`` ATen op.
+    """
+    output, logsumexp, dropout_mask = torch.ops.aten._scaled_dot_product_attention_flash_musa(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        dropout_p=dropout_p,
+        is_causal=causal,
+    )
+    return output.transpose(1, 2), q, k, v, logsumexp, dropout_mask
+
+
+@patch_function
+@requires_import("torch_musa", "flash_attn")
+def _patch_flash_attn():
+    """Patch flash_attn to use MUSA-compatible SDP implementations.
+
+    flash_attn is a CUDA-only library that ships custom CUDA kernels. On MUSA
+    we monkey-patch its public API to use ``scaled_dot_product_attention`` and
+    the MUSA-native flash attention ATen op instead.
+
+    Patched functions:
+    - ``flash_attn.flash_attn_varlen_func``
+    - ``flash_attn.flash_attn_func``
+    - ``flash_attn.flash_attn_interface._flash_attn_forward``
+    """
+    import flash_attn
+    import flash_attn.flash_attn_interface
+
+    flash_attn.flash_attn_varlen_func = _musa_flash_attn_varlen_func
+    flash_attn.flash_attn_func = _musa_flash_attn_func
+    flash_attn.flash_attn_interface._flash_attn_forward = _musa_flash_attn_forward
+
+    # Also patch the module-level imports that some projects use directly
+    flash_attn.flash_attn_interface.flash_attn_varlen_func = _musa_flash_attn_varlen_func
+    if hasattr(flash_attn.flash_attn_interface, "flash_attn_func"):
+        flash_attn.flash_attn_interface.flash_attn_func = _musa_flash_attn_func
+
+
 def apply_patches():
     """
     Apply all necessary patches for CUDA to MUSA translation.
@@ -1409,6 +1579,10 @@ def apply_patches():
         - cudaXxx -> musaXxx (for libmusart)
         - ncclXxx -> mcclXxx (for libmccl)
         - cublasXxx -> mublasXxx, curandXxx -> murandXxx (for libmublas, libmurand)
+    - flash_attn monkey-patches:
+        - flash_attn.flash_attn_varlen_func -> SDP-based MUSA implementation
+        - flash_attn.flash_attn_func -> SDP-based MUSA implementation
+        - flash_attn.flash_attn_interface._flash_attn_forward -> MUSA-native ATen op
 
     This function should be called once at import time.
 
